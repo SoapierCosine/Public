@@ -1,0 +1,321 @@
+import requests 
+import pandas as pd
+import time  # To add the delay in case of a retry
+import sys
+import os
+from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+
+# Your Eventbrite API key
+API_KEY = os.getenv("EVENTBRITE_API_KEY")
+if not API_KEY:
+    raise RuntimeError("EVENTBRITE_API_KEY not set")
+##            Turkey Shoot 
+event_ids = ['']  
+
+# Path to your OAuth credentials JSON file
+CREDENTIALS_FILE = r'C:\Users\davin\OneDrive\Documents\.py_code\key.json'
+SCOPES = ['https://www.googleapis.com/auth/spreadsheets', 'https://www.googleapis.com/auth/drive']
+
+# Authenticate and create the service for Google Sheets and Drive
+credentials = Credentials.from_service_account_file(CREDENTIALS_FILE, scopes=SCOPES)
+service = build('sheets', 'v4', credentials=credentials)
+drive_service = build('drive', 'v3', credentials=credentials)
+
+# Function to clear Google Sheet data
+def clear_google_sheet(spreadsheet_id, range_name):
+    try:
+        # Clear all existing data in the specified range
+        service.spreadsheets().values().clear(
+            spreadsheetId=spreadsheet_id,
+            range=range_name
+        ).execute()
+        print("Cleared existing data in the Google Sheet.")
+    except Exception as e:
+        print(f"Error clearing Google Sheet: {e}")
+
+# Function to update Google Sheet
+def update_google_sheet(spreadsheet_id, range_name, df):
+    df = df.fillna("")  # Replace NaN values with empty strings
+    values = [df.columns.values.tolist()] + df.values.tolist()  # Flatten the DataFrame into a list
+    body = {'values': values}
+
+    for attempt in range(3):  # Retry up to 3 times
+        try:
+            result = service.spreadsheets().values().update(
+                spreadsheetId=spreadsheet_id,
+                range=range_name,
+                valueInputOption="RAW",
+                body=body
+            ).execute()
+            print(f"{result.get('updatedCells')} cells updated.")
+            break  # If successful, break out of retry loop
+        except Exception as e:
+            if "502" in str(e):  # Check if it's a 502 error
+                print(f"502 error encountered, retrying in 30 seconds... (Attempt {attempt + 1})")
+                time.sleep(30)  # Wait 30 seconds before retrying
+            else:
+                print(f"Error updating Google Sheet: {e}")
+                raise e  # If it's another error, raise it
+
+# Function to apply formatting (bold and center-align headers)
+def format_google_sheet(spreadsheet_id):
+    requests_body = {
+        "requests": [
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": 0,  # Assuming we're working with the first sheet
+                        "startRowIndex": 0,  # Apply to header row (index 0)
+                        "endRowIndex": 1  # Only the first row
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "horizontalAlignment": "CENTER",  # Center-align text
+                            "textFormat": {
+                                "bold": True  # Make text bold
+                            }
+                        }
+                    },
+                    "fields": "userEnteredFormat(horizontalAlignment, textFormat)"
+                }
+            },
+            {
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": 0,
+                        "dimension": "COLUMNS",
+                        "startIndex": 0,
+                        "endIndex": 1
+                    },
+                    "properties": {
+                        "pixelSize": 50
+                    },
+                    "fields": "pixelSize"
+                }
+            }
+        ]
+    }
+
+    try:
+        service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body=requests_body
+        ).execute()
+        print("Applied formatting to the header row (bold and center-align).")
+    except Exception as e:
+        print(f"Error applying formatting: {e}")
+
+# Function to find an existing spreadsheet by event ID in a folder
+def find_spreadsheet_in_folder(event_name, folder_id):
+    query = f"'{folder_id}' in parents and mimeType = 'application/vnd.google-apps.spreadsheet' and name contains '{event_name}'"
+    results = drive_service.files().list(q=query, spaces='drive', fields="files(id, name)").execute()
+    files = results.get('files', [])
+    if files:
+        print(f"Found existing spreadsheet with ID: {files[0]['id']}")
+        return files[0]['id']  # Return the first matching spreadsheet
+    print("No spreadsheet found, will create a new one.")
+    return None
+
+# Function to share a folder with a specific user
+def share_folder_with_user(folder_id, user_email):
+    permission = {
+        'type': 'user',
+        'role': 'writer',  # 'reader' for view-only access
+        'emailAddress': user_email
+    }
+    try:
+        drive_service.permissions().create(
+            fileId=folder_id,
+            body=permission,
+            fields='id'
+        ).execute()
+        print(f"Shared folder {folder_id} with {user_email}")
+    except Exception as e:
+        print(f"Error sharing folder: {e}")
+
+# Function to create a new folder or find the existing one
+def get_or_create_folder(folder_name, user_email):
+    query = f"name = '{folder_name}' and mimeType = 'application/vnd.google-apps.folder'"
+    results = drive_service.files().list(q=query, spaces='drive', fields="files(id)").execute()
+    folders = results.get('files', [])
+    if folders:
+        folder_id = folders[0]['id']
+        print(f"Found existing folder with ID: {folder_id}")
+        return folder_id
+
+    # Create new folder if it doesn't exist
+    print("No existing folder found, creating a new one.")
+    folder_metadata = {
+        'name': folder_name,
+        'mimeType': 'application/vnd.google-apps.folder'
+    }
+    folder = drive_service.files().create(body=folder_metadata, fields='id').execute()
+    folder_id = folder.get('id')
+    print(f"Created folder with ID: {folder_id}")
+
+    # Share the folder with the specified user
+    share_folder_with_user(folder_id, user_email)
+    return folder_id
+
+# Helper function to sort DataFrame by rating
+def sort_dataframe_by_rating(df):
+    # Add a temporary column for sorting numeric values of ratings
+    df['Rating for Sorting'] = pd.to_numeric(df['USCF Rating'], errors='coerce')
+    # Sort the DataFrame by 'Rating for Sorting' and 'First Name'
+    sorted_df = df.sort_values(by=['Rating for Sorting', 'First Name'], ascending=[False, True])
+    # Drop the temporary sorting column
+    return sorted_df.drop(columns=['Rating for Sorting'])
+
+# Main logic to loop through each event
+def main():
+    print("Starting the script...")
+    folder_id = get_or_create_folder('Major Tournaments', 'dmeza.completechess@gmail.com')  # New folder for major tournaments
+    print(f"Folder ID obtained: {folder_id}")
+
+    for event_id in event_ids:
+        url = f'https://www.eventbriteapi.com/v3/events/{event_id}/attendees/'
+        event_url = f'https://www.eventbriteapi.com/v3/events/{event_id}/'  # For fetching event details
+        headers = {'Authorization': 'Bearer ' + API_KEY}
+
+        for attempt in range(3):  # Retry the Eventbrite API call up to 3 times
+            try:
+                event_response = requests.get(event_url, headers=headers)
+                if event_response.status_code != 200:
+                    continue  # Skip to the next attempt
+                event_data = event_response.json()
+                event_name = event_data['name']['text']  # Extract the event name
+
+                page_number = 1
+                attendees = []
+                while True:
+                    response = requests.get(url, headers=headers, params={'page': page_number})
+                    if response.status_code != 200:
+                        break
+                    data = response.json()
+                    attendees += data['attendees']
+                    pagination = data.get('pagination', {})
+                    if not pagination.get('has_more_items', False):
+                        break
+                    page_number += 1  # Move to the next page
+
+                if not attendees:
+                    continue
+
+                three_day_schedule = []
+                two_day_schedule = []
+
+                unique_uscf_ids = set()
+                unique_names = set()
+
+                for attendee in attendees:
+
+                    first_name = attendee['profile'].get('first_name', '').strip()
+                    last_name = attendee['profile'].get('last_name', '').strip()
+
+                    if first_name == 'Testy' and last_name == 'McTestface':
+                        continue
+
+                    uscf_rating = None
+                    uscf_id = None
+                    uscf_expiration = None
+                    schedule = None
+                    byes = []
+
+                    for answer in attendee.get('answers', []):
+                        question = answer.get('question')
+                        response = answer.get('answer', '').strip()
+
+                        if question == 'USCF Rating':
+                            uscf_rating = response or 'Unrated'
+                        elif question == 'USCF ID Number':
+                            uscf_id = response
+                        elif question == 'USCF Expiration Date':
+                            uscf_expiration = response
+                        elif question == 'Schedule':
+                            schedule = response
+                        elif 'Bye' in question:
+                            byes.append(response)
+
+                    byes_value = ', '.join(byes) if byes else 'None'
+
+                    if uscf_id:
+                        if uscf_id in unique_uscf_ids:
+                            continue
+                        unique_uscf_ids.add(uscf_id)
+                    else:
+                        name_tuple = (first_name.lower(), last_name.lower())
+                        if name_tuple in unique_names:
+                            continue
+                        unique_names.add(name_tuple)
+
+                    if not uscf_id and not schedule:
+                        continue
+
+                    attendee_data = {
+                        'First Name': first_name,
+                        'Last Name': last_name,
+                        'USCF Rating': uscf_rating,
+                        'USCF ID': uscf_id,
+                        'USCF Expiration': uscf_expiration,
+                        'Schedule': schedule,
+                        'Byes': byes_value
+                    }
+
+                    if schedule == '3-Day':
+                        three_day_schedule.append(attendee_data)
+                    elif schedule == '2-Day':
+                        two_day_schedule.append(attendee_data)
+
+                df_three_day = pd.DataFrame(three_day_schedule)
+                df_two_day = pd.DataFrame(two_day_schedule)
+
+                # Sort 3-Day schedule
+                df_three_day = sort_dataframe_by_rating(df_three_day)
+
+                # Sort 2-Day schedule
+                df_two_day = sort_dataframe_by_rating(df_two_day)
+
+                df_combined = pd.concat([df_three_day, pd.DataFrame([{}]), df_two_day]).reset_index(drop=True)
+
+                # Add participant numbering column to the far left, skipping the blank row
+                number = 1
+                numbers = []
+                for i in range(len(df_combined)):
+                    if df_combined.iloc[i].isnull().all():
+                        numbers.append('')
+                    else:
+                        numbers.append(number)
+                        number += 1
+
+                df_combined['#'] = numbers
+
+                # Reorder columns to place '#' at the start
+                columns = ['#'] + [col for col in df_combined.columns if col != '#']
+                df_combined = df_combined[columns]
+
+                spreadsheet_id = find_spreadsheet_in_folder(event_name, folder_id)
+                if not spreadsheet_id:
+                    file_metadata = {
+                        'name': f'{event_name}',
+                        'parents': [folder_id],
+                        'mimeType': 'application/vnd.google-apps.spreadsheet'
+                    }
+                    spreadsheet = drive_service.files().create(body=file_metadata, fields='id').execute()
+                    spreadsheet_id = spreadsheet.get('id')
+                
+                # Uncomment the following line if there is any column data to clear
+                # clear_google_sheet(spreadsheet_id, 'Sheet1!A:Z')
+
+                update_google_sheet(spreadsheet_id, 'Sheet1!A1', df_combined)
+                format_google_sheet(spreadsheet_id)
+
+                break  # If successful, break out of retry loop
+            except Exception as e:
+                print(f"Error occurred: {e}, retrying in 30 seconds... (Attempt {attempt + 1})")
+                time.sleep(30)  # Wait 30 seconds before retrying
+
+if __name__ == '__main__':
+    main()
+
+sys.exit()
